@@ -209,11 +209,6 @@ function clientIpOf(request: Request): string {
   return request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "unknown";
 }
 
-async function userIpAllowed(env: Env, username: string, ip: string): Promise<boolean> {
-  if (ip === "unknown") return false;
-  const account = (await getAdminAccounts(env))[username];
-  return ipAllowed(ip, account?.ipAllowlist ?? []);
-}
 
 // 用户级存储容量上限（字节）：超管为普通用户设置的自定义上限，未设置时用系统默认
 async function getUserStorageLimit(rootEnv: Env, owner: string): Promise<number> {
@@ -293,17 +288,24 @@ export default {
   },
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const pathname = new URL(request.url).pathname;
-    const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
+    const clientIp = clientIpOf(request);
     const userAgent = request.headers.get("User-Agent") || "";
     const contentLength = parseInt(request.headers.get("Content-Length") || "0");
-    if (pathname === "/" && (request.method === "GET" || request.method === "POST")) return adminRequest(request, env);
-    if (pathname === "/__admin" || pathname.startsWith("/__admin/")) return adminRequest(request, env);
-    if (pathname === "/s" || pathname.startsWith("/s/")) return serveShare(request, env);
     // robots.txt 与 /.well-known/security.txt（RFC 9116）：无需认证的合规固定端点
     if (request.method === "GET" && (pathname === "/robots.txt" || pathname === "/.well-known/security.txt")) return wellKnownResponse(pathname, env);
     if (request.method === "OPTIONS") return optionsResponse();
+    // 请求频率限流按「管理界面 / WebDAV」分桶：两者常在同一出口 IP，共用一个桶会让同步客户端的
+    // 突发流量把管理页打成 429；分桶后各自仍有独立配额。
+    // 分桶口径必须和下面的路由分发一致：WebDAV 客户端会 PROPFIND/LOCK 根路径 "/"，那不是管理页
+    const isAdminRoute = pathname === "/__admin" || pathname.startsWith("/__admin/") || (pathname === "/" && (request.method === "GET" || request.method === "POST"));
+    const rateLimitBucket = isAdminRoute ? "ui" : "dav";
+    if (!(await env.RATE_LIMITER.limit({ key: `${rateLimitBucket}:${clientIp}` })).success) {
+      return textResponse("Too Many Requests", 429, { "Retry-After": "60", "X-RateLimit-Limit": String(DEFAULT_RATE_LIMIT.maxRequestsPerMinute), "X-RateLimit-Remaining": "0" });
+    }
+    if (isAdminRoute) return adminRequest(request, env);
+    if (pathname === "/s" || pathname.startsWith("/s/")) return serveShare(request, env);
     let username = "anonymous";
-    const webdavAccount = await authenticate(request, env);
+    const webdavAccount = await authenticate(request, env, clientIp);
     if (!webdavAccount) {
       return new Response("Unauthorized", {
         status: 401,
@@ -318,17 +320,11 @@ export default {
     }
     const scopedEnv = createScopedEnv(env, storageScope(webdavAccount));
     // 新增：检查流量限制
-    const rateLimit = await checkRateLimit(scopedEnv, clientIp, request.method, contentLength);
+    const rateLimit = await checkRateLimit(env, clientIp, request.method, contentLength);
     if (!rateLimit.allowed) {
       await logAccess(env, { timestamp: new Date().toISOString(), method: request.method, path: pathname, status: 429, clientIp, userAgent, user: username });
-      return new Response("Too Many Requests", {
-        status: 429,
-        headers: {
-          "Retry-After": String(rateLimit.retryAfter),
-          "X-RateLimit-Limit": String(DEFAULT_RATE_LIMIT.maxRequestsPerMinute),
-          "X-RateLimit-Remaining": "0",
-        },
-      });
+      // 这里是「每小时上传字节」超限，不是每分钟请求数，头里必须报字节口径，否则客户端会误判成请求频率
+      return textResponse("Too Many Requests", 429, { "Retry-After": String(rateLimit.retryAfter), "X-RateLimit-Bytes-Per-Hour": String(DEFAULT_RATE_LIMIT.maxUploadBytesPerHour) });
     }
     let path: string;
     try {
@@ -394,9 +390,8 @@ async function logAccess(env: Env, log: Omit<AccessLog, "timestamp"> & { timesta
   const logKey = `${LOG_PREFIX}${String(1e13 - Date.now()).padStart(13, "0")}-${Math.random().toString(36).slice(2)}`;
   try {
     await env.WEBDAV_KV.put(logKey, JSON.stringify(accessLog), { expirationTtl: retentionDays * 24 * 60 * 60 });
-    // 每日上限计数器按约 1/10 概率批量 +10 回写，省 90% 计数器写入；
-    // 上限仅作防滥用安全阀，允许 ±少量计数误差
-    if (Math.random() < 0.1) await env.WEBDAV_KV.put(dailyKey, String(writtenToday + 10), { expirationTtl: 172800 });
+    // 每条精确 +1：概率采样会让 MAX_DAILY_LOGS_PER_USER 被低估数倍，日上限就失去意义了
+    await env.WEBDAV_KV.put(dailyKey, String(writtenToday + 1), { expirationTtl: 172800 });
   } catch (error) {
     // 日志写入失败不应影响主请求的响应
     console.error("Failed to write access log", error);
@@ -454,14 +449,19 @@ async function readSyncState(env: Env): Promise<SyncState> {
   return { seq: 0, changes: {} };
 }
 
-async function recordSyncChange(env: Env, path: string, kind: "modified" | "deleted"): Promise<void> {
-  if (!path) return;
+async function recordSyncChange(env: Env, paths: string | string[], kind: "modified" | "deleted"): Promise<void> {
+  const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+  if (!list.length) return;
   try {
     const state = await readSyncState(env);
     // 懒激活：默认不记录变更；仅当出现过 sync-token REPORT 客户端（见 reportMethod）后才开始写，省 KV 写入
     if (!state.activated) return;
-    state.seq += 1;
-    state.changes = { ...state.changes, [path]: { seq: state.seq, kind } };
+    const updated = { ...state.changes };
+    for (const path of list) {
+      state.seq += 1;
+      updated[path] = { seq: state.seq, kind };
+    }
+    state.changes = updated;
     const keys = Object.keys(state.changes);
     if (keys.length > SYNC_MAX_CHANGES) {
       // 变更记录超上限时淘汰最老条目，避免无限增长
@@ -525,21 +525,38 @@ async function exportUserDataResponse(env: Env, username: string): Promise<Respo
   return new Response(JSON.stringify(payload, null, 2), { headers: { "Content-Type": "application/json; charset=utf-8", "Content-Disposition": `attachment; filename="webdav-data-${encodeURIComponent(username)}-${new Date().toISOString().slice(0, 10)}.json"`, "Cache-Control": "no-store" } });
 }
 
-async function authenticate(request: Request, env: Env): Promise<WebdavAccount | null> {
+async function authenticate(request: Request, env: Env, clientIp: string): Promise<WebdavAccount | null> {
   const header = request.headers.get("Authorization");
   if (!header?.startsWith("Basic ")) return null;
   try {
     const decoded = atob(header.slice(6));
     const separator = decoded.indexOf(":");
     if (separator < 0) return null;
-    const account = await getWebdavAccountByUsername(env, decoded.slice(0, separator));
-    if (!account) return null;
+    const username = decoded.slice(0, separator);
+    const lock = getLoginLockConfig(env);
+    const dimension = `dav:${clientIp}:${username}`;
+    // WebDAV 客户端（Finder、手机同步）会用存着的旧密码自动重试，几次就能把自己锁死，
+    // 且锁上后客户端只显示 401、看不出是被锁；DAV 维度用比后台登录更宽松的上限
+    const davMaxAttempts = Math.max(lock.maxAttempts, 20);
+    const attempts = await readAuthAttempts(env, dimension, lock.windowSeconds);
+    if (attempts >= davMaxAttempts) return null;
+    const account = await getWebdavAccountByUsername(env, username);
+    if (!account) {
+      await checkAuthAttempts(env, dimension, davMaxAttempts, lock.windowSeconds);
+      return null;
+    }
     const password = decoded.slice(separator + 1);
-    if (await verifyPassword(password, account.passwordHash, account.salt)) return account;
+    // 认证成功即清掉本窗口的失败计数：否则用户改对密码后仍要被剩余窗口时间挡在门外
+    const authenticated = async (): Promise<WebdavAccount> => {
+      if (attempts > 0) await clearAuthAttempts(env, dimension, lock.windowSeconds);
+      return account;
+    };
+    if (await verifyPassword(password, account.passwordHash, account.salt)) return authenticated();
     // 应用专用密码：第三方客户端用独立密码访问，主密码不外泄，可单独吊销
     for (const appEntry of account.appPasswords ?? []) {
-      if (await verifyPassword(password, appEntry.passwordHash, appEntry.salt)) return account;
+      if (await verifyPassword(password, appEntry.passwordHash, appEntry.salt)) return authenticated();
     }
+    await checkAuthAttempts(env, dimension, davMaxAttempts, lock.windowSeconds);
     return null;
   } catch {
     return null;
@@ -588,13 +605,6 @@ interface WebdavAccount extends Credentials {
   appPasswords?: AppPasswordEntry[];
 }
 
-async function getWebdavCredentials(env: Env): Promise<Credentials> {
-  const account = await getWebdavAccountByUsername(env, env.WEBDAV_USERNAME || DEFAULT_USERNAME);
-  return account || {
-    username: env.WEBDAV_USERNAME || DEFAULT_USERNAME,
-    passwordHash: await hashPassword(env.WEBDAV_PASSWORD || DEFAULT_PASSWORD, "default-salt"), salt: "default-salt",
-  };
-}
 
 async function getAdminCredentials(env: Env): Promise<Credentials> {
   const accounts = await getAdminAccounts(env);
@@ -626,6 +636,7 @@ async function getAdminAccounts(env: Env): Promise<Record<string, AdminAccount>>
         passwordHash: await hashPassword(env.ADMIN_PASSWORD || DEFAULT_PASSWORD, salt),
         salt,
         role: "admin",
+        mustChangePassword: !env.ADMIN_PASSWORD,
       };
       changed = true;
     }
@@ -636,6 +647,7 @@ async function getAdminAccounts(env: Env): Promise<Record<string, AdminAccount>>
         passwordHash: await hashPassword(DEFAULT_PASSWORD, salt),
         salt,
         role: "admin",
+        mustChangePassword: true,
       };
       changed = true;
     }
@@ -650,6 +662,7 @@ async function getAdminAccounts(env: Env): Promise<Record<string, AdminAccount>>
       passwordHash: await hashPassword(DEFAULT_PASSWORD, defaultSalt),
       salt: defaultSalt,
       role: "admin",
+      mustChangePassword: true,
     },
   };
   if (legacy?.username && legacy.passwordHash && legacy.salt && legacy.username !== DEFAULT_USERNAME) {
@@ -663,6 +676,7 @@ async function getAdminAccounts(env: Env): Promise<Record<string, AdminAccount>>
       passwordHash: await hashPassword(env.ADMIN_PASSWORD || DEFAULT_PASSWORD, salt),
       salt,
       role: "admin",
+      mustChangePassword: !env.ADMIN_PASSWORD,
     };
   }
   await env.WEBDAV_KV.put(ADMIN_ACCOUNTS_KEY, JSON.stringify(accounts));
@@ -733,12 +747,28 @@ async function mutateAccountTable<T>(
 }
 
 // 后台登录/注册防爆破：按维度计数，窗口期内达到上限即拒绝
-async function checkAuthAttempts(env: Env, dimension: string, limit: number, windowSeconds: number): Promise<boolean> {
-  const now = Date.now();
-  const kvKey = `authlimit:${dimension}:${Math.floor(now / (windowSeconds * 1000))}`;
+// KV 键按「维度 + 窗口序号」固定切片，窗口过期即自然换键，TTL 仅为兜底清理
+function authAttemptKey(dimension: string, windowSeconds: number): string {
+  return `authlimit:${dimension}:${Math.floor(Date.now() / (windowSeconds * 1000))}`;
+}
+
+async function readAuthAttempts(env: Env, dimension: string, windowSeconds: number): Promise<number> {
+  return parseInt(await env.WEBDAV_KV.get(authAttemptKey(dimension, windowSeconds)) || "0");
+}
+
+async function clearAuthAttempts(env: Env, dimension: string, windowSeconds: number): Promise<void> {
+  try {
+    await env.WEBDAV_KV.delete(authAttemptKey(dimension, windowSeconds));
+  } catch {
+    // 清理失败只是让失败计数多留一会儿，不影响本次认证结果
+  }
+}
+
+async function checkAuthAttempts(env: Env, dimension: string, limit: number, windowSeconds: number, increment = true): Promise<boolean> {
+  const kvKey = authAttemptKey(dimension, windowSeconds);
   const count = parseInt(await env.WEBDAV_KV.get(kvKey) || "0");
   if (count >= limit) return false;
-  await env.WEBDAV_KV.put(kvKey, String(count + 1), { expirationTtl: windowSeconds });
+  if (increment) await env.WEBDAV_KV.put(kvKey, String(count + 1), { expirationTtl: windowSeconds });
   return true;
 }
 
@@ -875,8 +905,18 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 async function adminRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (request.method === "POST") {
+    const sourceOrigin = request.headers.get("Origin") || request.headers.get("Referer");
+    if (sourceOrigin) {
+      try {
+        if (new URL(sourceOrigin).origin !== url.origin) return textResponse("Forbidden: Cross-site request", 403);
+      } catch {
+        return textResponse("Forbidden: Invalid origin", 403);
+      }
+    }
+  }
   const isRoot = url.pathname === "/";
-  if (isRoot && url.searchParams.get("action") === "logout") {
+  if (isRoot && request.method === "POST" && url.searchParams.get("action") === "logout") {
     // 登出必须吊销服务端会话，仅清 cookie 会让泄露的 token 继续有效
     const token = sessionToken(request);
     if (token) await env.WEBDAV_KV.delete(`${SESSION_PREFIX}${token}`);
@@ -916,14 +956,14 @@ async function adminRequest(request: Request, env: Env): Promise<Response> {
     // 登录防爆破参数可配置（LOGIN_MAX_ATTEMPTS / LOGIN_LOCK_MINUTES）
     const lock = getLoginLockConfig(env);
     const lockMessage = `尝试次数过多，请 ${Math.ceil(lock.windowSeconds / 60)} 分钟后再试`;
+    const loginIp = clientIpOf(request);
+    if (!(await checkAuthAttempts(env, `login:${loginIp}:${username}`, lock.maxAttempts, lock.windowSeconds, false))) return adminLoginPage(lockMessage);
     const credentials = (await getAdminAccounts(env))[username];
     if (!credentials || !(await verifyPassword(password, credentials.passwordHash, credentials.salt))) {
       // 登录失败按 IP+用户名限频，防止暴力破解
-      const loginIp = clientIpOf(request);
       if (!(await checkAuthAttempts(env, `login:${loginIp}:${username}`, lock.maxAttempts, lock.windowSeconds))) return adminLoginPage(lockMessage);
       return adminLoginPage("用户名或密码错误");
     }
-    const loginIp = clientIpOf(request);
     // IP 白名单：密码验证通过后仍需校验来源 IP，未配置则不限制
     if (!ipAllowed(loginIp, credentials.ipAllowlist ?? [])) {
       if (!(await checkAuthAttempts(env, `login:${loginIp}:${username}`, lock.maxAttempts, lock.windowSeconds))) return adminLoginPage(lockMessage);
@@ -937,6 +977,8 @@ async function adminRequest(request: Request, env: Env): Promise<Response> {
         return adminLoginPage("两步验证码错误或已过期");
       }
     }
+    // 登录成功即清本窗口失败计数：避免「先错几次、随后登录成功、之后又错一次」被放大成整段锁定
+    await clearAuthAttempts(env, `login:${loginIp}:${username}`, lock.windowSeconds);
     // 会话记录最后活跃时间（支持 SESSION_IDLE_MINUTES 空闲超时）；保持时长由用户在用户管理页自选
     const token = bytesToBase64(crypto.getRandomValues(new Uint8Array(32)));
     // sessionDurationHours = 0 时不设 Max-Age：Cookie 成为浏览器会话 Cookie，关闭浏览器即注销；KV 以 7 天兜底过期
@@ -959,12 +1001,12 @@ async function adminRequest(request: Request, env: Env): Promise<Response> {
   const sessionAccount = (await getAdminAccounts(env))[sessionUser_];
   // 会话级 IP 白名单校验：启用白名单后，来自非信任 IP 的已登录会话同样拒绝（覆盖超管与普通用户路径）
   if (sessionAccount && !ipAllowed(clientIpOf(request), sessionAccount.ipAllowlist ?? [])) return textResponse("Forbidden: 当前 IP 不在该账户的访问白名单内", 403);
-  if (sessionAccount?.role === "admin") return superAdminRequest(request, env, sessionAccount);
   const view = url.searchParams.get("view") || "home";
-  // 强制改密门禁：超管重置过密码的账户，改密成功前仅可访问安全设置页
+  // 强制改密门禁：默认密码或超管重置密码的账户，改密成功前仅可访问改密页
   if (sessionAccount?.mustChangePassword && view !== "change-password") {
     return new Response(null, { status: 303, headers: { Location: "/?view=change-password" } });
   }
+  if (sessionAccount?.role === "admin" && !(sessionAccount.mustChangePassword && view === "change-password")) return superAdminRequest(request, env, sessionAccount);
   // 新增：用户级修改密码页面（需校验当前密码，仅普通用户可用）
   if (request.method === "GET" && view === "change-password") {
     return adminChangePasswordPage(env, sessionUser_, "", "", "", [], sessionToken(request) ?? "");
@@ -1119,7 +1161,7 @@ async function adminRequest(request: Request, env: Env): Promise<Response> {
       await logAudit(env, { actor: adminUsername, action: "save-user-password", target: adminUsername, clientIp: clientIpOf(request) });
       return await adminPage(request, env, "密码已更新");
     }
-    if (action === "create-admin" || action === "save-admin") return textResponse("普通用户无权执行管理员操作", 403);
+    if (action === "create-admin") return textResponse("普通用户无权执行管理员操作", 403);
     // 登录状态自选（7天/3天/1天/12小时/1小时/关闭浏览器即注销）；保存后当前会话立即按新时长调整
     if (action === "set-session-duration") {
       const allowedHours = [168, 72, 24, 12, 1, 0];
@@ -1241,24 +1283,6 @@ async function adminRequest(request: Request, env: Env): Promise<Response> {
         return null;
       });
       return revokeError ? adminAccountPage(request, env, account, "", revokeError) : adminAccountPage(request, env, account);
-    }
-    if (action === "save-admin") {
-      const username = String(form.get("adminUsername") || "").trim();
-      const password = String(form.get("adminPassword") || "");
-      if (!/^[A-Za-z0-9._-]{2,64}$/.test(username)) return await adminPage(request, env, "管理员账户须为 2-64 位字母、数字、点、下划线或短横线");
-      const adminPasswordError = passwordPolicyError(env, password);
-      if (adminPasswordError) return await adminPage(request, env, adminPasswordError);
-      const salt = bytesToBase64(crypto.getRandomValues(new Uint8Array(16)));
-      const admins = await getAdminAccounts(env);
-      delete admins[adminUsername];
-      admins[username] = { username, salt, passwordHash: await hashPassword(password, salt) };
-      for (const account of ownedAccounts) {
-        account.owner = username;
-        account.url = webdavAccountUrl(request, account);
-      }
-      await env.WEBDAV_KV.put(ADMIN_ACCOUNTS_KEY, JSON.stringify(admins));
-      await env.WEBDAV_KV.put(WEBDAV_ACCOUNTS_KEY, JSON.stringify(webdavAccounts));
-      return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": "cf_webdav_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0" } });
     }
     if (view === "files" && ["upload", "delete", "mkdir", "batch-delete", "batch-move", "create-share", "revoke-share", "copy-file"].includes(action)) {
       const selected = webdavAccounts[String(form.get("accountUsername") || url.searchParams.get("account") || "")];
@@ -1565,12 +1589,6 @@ async function adminAccountPage(request: Request, env: Env, account: WebdavAccou
   return htmlResponse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(account.username)} - WebDAV 管理</title><style>${ADMIN_CSS}${FILES_CSS}</style><body>${topbarHtml("账户管理", `<a class="text-link inverse" href="/">返回账户选择</a><a class="text-link inverse" href="/?action=logout">退出登录</a>`)}<main class="dashboard">${pageHeadingHtml("WEBDAV ACCOUNT", account.username, `当前账户包含 ${fileCount} 个文件，仅显示此账户的数据。`)}<section class="content-grid"><article class="config-card wide-card"><div class="card-heading"><div><p class="eyebrow">CONNECTION</p><h2>账户连接信息</h2></div><span class="icon-badge">${escapeHtml(account.uuid || "------")}</span></div><p class="muted">服务链接：${escapeHtml(accountUrl)}</p><form method="post" action="/?view=account&account=${encodeURIComponent(account.username)}" class="config-form"><input type="hidden" name="action" value="save-service"><input type="hidden" name="accountUsername" value="${escapeHtml(account.username)}"><label>账户<input name="serviceUsername" value="${escapeHtml(account.username)}" autocomplete="username" readonly title="账户名是存储路径标识，不可修改"></label><label>密码<input name="servicePassword" type="password" autocomplete="new-password" minlength="8" placeholder="输入新密码" required></label><label>6 位 UUID<input name="accountUuid" value="${escapeHtml(account.uuid || "")}" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label><label>存储配额（GB，0 表示不限制，上限 ${quotaCeilingGb} GB）<input name="quotaGb" type="number" min="0" max="${quotaCeilingGb}" step="0.1" value="${account.quotaBytes ? (account.quotaBytes / 1024 ** 3).toString() : "0"}"></label><button class="primary-button" type="submit">保存账户信息</button></form><a class="secondary-button inline-button" href="/?view=files&account=${encodeURIComponent(account.username)}">打开此账户文件</a></article><article class="config-card wide-card"><div class="card-heading"><div><p class="eyebrow">APP PASSWORDS</p><h2>应用专用密码</h2></div><span class="icon-badge">${(account.appPasswords ?? []).length}</span></div><p class="muted">为第三方客户端生成独立密码，主密码不外泄；应用密码可随时单独吊销，不影响主密码登录。</p>${newAppPassword ? `<p class="notice success">新应用密码已生成（仅显示这一次，请立即保存）：<code>${escapeHtml(newAppPassword)}</code></p>` : ""}${appPasswordError ? `<p class="error">${escapeHtml(appPasswordError)}</p>` : ""}<div class="account-list">${appPasswordRows || '<span class="muted">暂无应用密码。</span>'}</div><form method="post" action="/?view=account&account=${encodeURIComponent(account.username)}" class="config-form"><input type="hidden" name="action" value="create-app-password"><input type="hidden" name="accountUsername" value="${escapeHtml(account.username)}"><label>用途名称（如：RaiDrive、电脑备份）<input name="appName" maxlength="32" required></label><button class="primary-button" type="submit">生成应用密码</button></form></article></section></main></body></html>`);
 }
 
-async function adminAccountsPage(request: Request, env: Env, adminUsername: string): Promise<Response> {
-  const accounts = Object.values(await getWebdavAccounts(env)).filter((account) => account.owner === adminUsername);
-  const rows = accounts.map((account) => `<article class="config-card account-card"><div class="card-heading"><div><p class="eyebrow">WEBDAV ACCOUNT</p><h2>${escapeHtml(account.username)}</h2></div><span class="icon-badge">${escapeHtml(account.username.slice(0, 2).toUpperCase())}</span></div><p class="muted">服务链接：${escapeHtml(account.url)}</p><form method="post" action="/?view=accounts" class="config-form"><input type="hidden" name="action" value="save-service"><input type="hidden" name="accountUsername" value="${escapeHtml(account.username)}"><label>账户<input name="serviceUsername" value="${escapeHtml(account.username)}" readonly title="账户名是存储路径标识，不可修改"></label><label>密码<input name="servicePassword" type="password" minlength="8" placeholder="输入新密码" required></label><label>服务链接<input name="url" type="url" value="${escapeHtml(account.url)}" required></label><button class="primary-button" type="submit">保存 WebDAV 账户</button><a class="secondary-button inline-button" href="/?view=files&account=${encodeURIComponent(account.username)}">打开此账户文件</a></form></article>`).join("");
-  const createForm = accounts.length < 2 ? `<article class="config-card account-card"><div class="card-heading"><div><p class="eyebrow">NEW ACCOUNT</p><h2>创建 WebDAV 账户</h2></div><span class="icon-badge">+</span></div><p class="muted">每个管理员最多拥有 2 个 WebDAV 账户。</p><form method="post" action="/?view=accounts" class="config-form"><input type="hidden" name="action" value="create-webdav"><label>账户<input name="serviceUsername" required></label><label>密码<input name="servicePassword" type="password" minlength="8" required></label><button class="primary-button" type="submit">创建账户</button></form></article>` : "";
-  return htmlResponse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>账号管理</title><style>${ADMIN_CSS}${FILES_CSS}</style><body>${topbarHtml("账号管理", `<a class="text-link inverse" href="/">返回管理中心</a><a class="text-link inverse" href="/?action=logout">退出登录</a>`)}<main class="dashboard">${pageHeadingHtml("ACCOUNT MANAGEMENT", "账号管理", `当前管理员：${adminUsername}。每个管理员最多拥有两个 WebDAV 账户。`)}<section class="content-grid">${rows}${createForm}</section><section class="config-card admin-account-card"><div class="card-heading"><div><p class="eyebrow">NEW ADMIN</p><h2>创建管理员账户</h2></div></div><form method="post" action="/?view=accounts" class="config-form"><input type="hidden" name="action" value="create-admin"><label>管理员账户<input name="adminUsername" required></label><label>管理员密码<input name="adminPassword" type="password" minlength="8" required></label><button class="primary-button" type="submit">创建管理员</button></form></section></main></body></html>`);
-}
 
 // 会话值兼容两种格式：旧版纯用户名字符串与新版 { user, lastSeen } JSON（支持空闲超时）
 function sessionValueOf(raw: string | null): { user: string; lastSeen: number; exp?: number; role?: "admin" | "user" } | null {
@@ -1614,7 +1632,7 @@ async function sessionUser(request: Request, env: Env): Promise<string | null> {
       : idleSeconds > 0 ? Math.min(1_800_000, idleSeconds * 500) : 1_800_000;
     if (Date.now() - session.lastSeen > refreshMs) {
       const remainSeconds = session.exp ? Math.max(60, Math.ceil((session.exp - Date.now()) / 1000)) : SESSION_TTL;
-      await env.WEBDAV_KV.put(`${SESSION_PREFIX}${token}`, JSON.stringify({ user: session.user, lastSeen: Date.now(), exp: session.exp }), { expirationTtl: remainSeconds });
+      await env.WEBDAV_KV.put(`${SESSION_PREFIX}${token}`, JSON.stringify({ user: session.user, lastSeen: Date.now(), exp: session.exp, role: session.role }), { expirationTtl: remainSeconds });
     }
   }
   return session.user;
@@ -1661,7 +1679,6 @@ async function adminFilesAction(request: Request, env: Env, form: FormData, user
       operationMethod = "PUT";
       const quotaResponse = await ensureStorageCapacity(env, scopedEnv, account, path, file.size);
       if (quotaResponse) return quotaResponse;
-      const existingObject = await scopedEnv.WEBDAV_BUCKET.head(path);
       await scopedEnv.WEBDAV_BUCKET.put(path, file.stream(), { httpMetadata: { contentType: file.type || "application/octet-stream" } });
       await scopedEnv.WEBDAV_KV.put(metaKey(path), JSON.stringify({ type: "file", size: file.size, contentType: file.type || "application/octet-stream", updatedAt: new Date().toISOString() }));
     } else if (action === "mkdir") {
@@ -1787,7 +1804,6 @@ async function adminUploadStream(request: Request, env: Env, account: WebdavAcco
   if (!Number.isSafeInteger(contentLength) || contentLength <= 0) return textResponse("Content-Length 缺失", 411);
   const quotaResponse = await ensureStorageCapacity(env, scopedEnv, account, path, contentLength);
   if (quotaResponse) return quotaResponse;
-  const existingObject = await scopedEnv.WEBDAV_BUCKET.head(r2Key(path));
   const contentType = request.headers.get("Content-Type") || "application/octet-stream";
   await scopedEnv.WEBDAV_BUCKET.put(r2Key(path), request.body, { httpMetadata: { contentType } });
   await scopedEnv.WEBDAV_KV.put(metaKey(path), JSON.stringify({ type: "file", size: contentLength, contentType, updatedAt: new Date().toISOString() }));
@@ -2068,6 +2084,7 @@ async function adminFilesPage(request: Request, env: Env, account: WebdavAccount
     return `<a class="sort-link" href="${pageUrl({ sort: key, order: nextOrder })}">${label}${marker}</a>`;
   };
   const pager = !query && totalPages > 1 ? `<nav class="files-pager">${currentPage > 1 ? `<a class="pager-link" href="${pageUrl({ page: String(currentPage - 1) })}">‹ 上一页</a>` : `<span class="pager-link disabled">‹ 上一页</span>`}<span class="pager-status">第 ${currentPage} / ${totalPages} 页（共 ${totalEntries} 项）</span>${currentPage < totalPages ? `<a class="pager-link" href="${pageUrl({ page: String(currentPage + 1) })}">下一页 ›</a>` : `<span class="pager-link disabled">下一页 ›</span>`}</nav>` : "";
+  // 搜索结果超过 200 条会静默截断（搜索态不渲染分页器），必须给出可见提示，否则用户会以为文件丢了
   const searchHint = query ? `<p class="muted search-hint">${searchCapped ? `匹配项较多，仅显示前 200 条，请细化关键词（共 ${totalEntries} 项匹配）。` : `搜索“${escapeHtml(url.searchParams.get("q") || "")}”，共 ${totalEntries} 项匹配。`}</p>` : "";
   const shareExpirySelect = `<select name="expiresIn" class="share-expiry" title="有效期"><option value="1">1 小时</option><option value="24" selected>1 天</option><option value="168">7 天</option><option value="720">30 天</option></select>`;
   // 预览：图片文件行内直接展示缩略图，文件名可点击进入预览页；复制按钮的建议副本名服务端生成
@@ -2081,7 +2098,7 @@ async function adminFilesPage(request: Request, env: Env, account: WebdavAccount
     ...(currentPath && !query ? [`<tr><td class="check-col"></td><td class="file-name"><a href="/?view=files&account=${encodeURIComponent(accountUsername)}${parent ? `&path=${encodeURIComponent(parent)}` : ""}">↩ 返回上级目录</a></td><td>目录</td><td>-</td><td>-</td><td>-</td></tr>`] : []),
     ...pageEntries.map((entry) => entry.directory ? `<tr><td class="check-col"><input type="checkbox" class="file-check" form="files-batch-form" name="paths" value="${escapeHtml(entry.key)}"></td><td class="file-name"><span class="folder-icon">DIR</span><a href="/?view=files&account=${encodeURIComponent(accountUsername)}&path=${encodeURIComponent(entry.key)}">${escapeHtml(entry.key.slice(prefix.length))}/</a></td><td>目录</td><td>-</td><td>-</td><td><form method="post" action="/?view=files" onsubmit="return confirm('删除该目录及其内部所有文件吗？内容将移入回收站，可在 ${TRASH_RETENTION_DAYS} 天内恢复。')"><input type="hidden" name="action" value="delete"><input type="hidden" name="accountUsername" value="${escapeHtml(accountUsername)}"><input type="hidden" name="path" value="${escapeHtml(entry.key)}"><input type="hidden" name="currentPath" value="${escapeHtml(currentPath)}"><button class="danger-button" type="submit">删除</button></form></td></tr>` : `<tr><td class="check-col"><input type="checkbox" class="file-check" form="files-batch-form" name="paths" value="${escapeHtml(entry.key)}"></td><td class="file-name">${previewKindOf(entry.key.slice(entry.key.lastIndexOf("/") + 1)) === "image" ? `<img class="file-thumb" loading="lazy" src="${previewUrl(entry.key)}" alt="">` : `<span class="file-icon">FILE</span>`}<a href="/?view=preview&account=${encodeURIComponent(accountUsername)}&path=${encodeURIComponent(entry.key)}">${escapeHtml(entry.key.slice(prefix.length))}</a></td><td>文件${fileExtOf(entry.key) ? `（${escapeHtml(fileExtOf(entry.key))}）` : ""}</td><td>${formatBytes(entry.size)}</td><td>${formatDateTime(new Date(entry.uploaded))}</td><td><div class="row-actions"><form method="post" action="/?view=files" class="share-form" onsubmit="return confirm('创建该文件的公开分享链接吗？任何人在有效期内都可通过链接下载。')"><input type="hidden" name="action" value="create-share"><input type="hidden" name="accountUsername" value="${escapeHtml(accountUsername)}"><input type="hidden" name="currentPath" value="${escapeHtml(currentPath)}"><input type="hidden" name="path" value="${escapeHtml(entry.key)}">${shareExpirySelect}<button class="secondary-button" type="submit">分享</button></form><form method="post" action="/?view=files" class="copy-form"><input type="hidden" name="action" value="copy-file"><input type="hidden" name="accountUsername" value="${escapeHtml(accountUsername)}"><input type="hidden" name="currentPath" value="${escapeHtml(currentPath)}"><input type="hidden" name="path" value="${escapeHtml(entry.key)}"><input type="hidden" name="copyName"><button class="secondary-button" type="button" data-suggest="${escapeHtml(suggestedCopyName(entry.key))}" onclick="return promptCopy(this.form, this.getAttribute('data-suggest'))">复制</button></form><form method="post" action="/?view=files" onsubmit="return confirm('确认删除此文件吗？')"><input type="hidden" name="action" value="delete"><input type="hidden" name="accountUsername" value="${escapeHtml(accountUsername)}"><input type="hidden" name="path" value="${escapeHtml(entry.key)}"><input type="hidden" name="currentPath" value="${escapeHtml(currentPath)}"><button class="danger-button" type="submit">删除</button></form></div></td></tr>`),
   ].join("");
-    return htmlResponse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>文件管理</title><style>${ADMIN_CSS}${FILES_CSS}</style><body>${topbarHtml("文件管理", `<a class="text-link inverse" href="/?view=account&account=${encodeURIComponent(accountUsername)}">返回账户管理</a><a class="text-link inverse" href="/">返回账户选择</a>`)}<main class="dashboard">${pageHeadingHtml("FILE MANAGER", "文件管理", `账户：${accountUsername}　当前位置：/${currentPath}`, `<div class="files-storage-stack"><div class="storage-badge"><span>当前账户已用空间${account.quotaBytes ? " / 配额" : ""}</span><strong>${formatStorageUsage(usedBytes)}${account.quotaBytes ? ` / ${formatStorageUsage(account.quotaBytes)}` : ""}</strong></div><a class="secondary-button" href="/?view=trash&account=${encodeURIComponent(accountUsername)}">回收站</a></div>`)}${batchNotice}<section class="files-search"><form method="get" action="/" class="files-search-form"><input type="hidden" name="view" value="files"><input type="hidden" name="account" value="${escapeHtml(accountUsername)}"><input type="hidden" name="path" value="${escapeHtml(currentPath)}"><input name="q" type="search" placeholder="搜索当前目录及子目录内的文件" value="${escapeHtml(url.searchParams.get("q") || "")}"><button class="secondary-button" type="submit">搜索</button>${query ? `<a class="text-link" href="${pageUrl({ q: "" })}">清除搜索</a>` : ""}</form></section><section class="file-actions"><article class="file-action-card upload-card" id="upload-card"><div class="file-action-heading"><strong>上传文件</strong><span>支持拖拽与多文件，大文件流式上传并显示进度</span></div><div class="upload-row"><input type="file" id="upload-file-input" multiple><button class="primary-button" type="button" onclick="return startUpload()">上传文件</button></div><div class="upload-queue" id="upload-queue"></div><span class="upload-status" id="upload-status"></span></article><article class="file-action-card"><div class="file-action-heading"><strong>新建目录</strong><span>在当前目录创建一个文件夹</span></div><form method="post" action="/?view=files" class="mkdir-form"><input type="hidden" name="action" value="mkdir"><input type="hidden" name="accountUsername" value="${escapeHtml(accountUsername)}"><input type="hidden" name="currentPath" value="${escapeHtml(currentPath)}"><input name="name" placeholder="目录名称" required><button class="secondary-button" type="submit">新建目录</button></form></article></section><section class="file-table-wrap"><table><thead><tr><th class="check-col"><input type="checkbox" id="files-select-all" onchange="toggleFileSelect(this.checked)" title="全选" aria-label="全选"></th><th>${sortLink("name", "名称")}</th><th>${sortLink("type", "类型")}</th><th>${sortLink("size", "大小")}</th><th>${sortLink("time", "上传时间")}</th><th>操作</th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-state">${query ? "没有匹配的文件" : "当前目录为空"}</td></tr>`}</tbody></table></section>${pager}${batchToolbar}${sharesSection}<script>function startUpload(){var input=document.getElementById('upload-file-input');var files=input.files&&input.files.length?Array.prototype.slice.call(input.files):[];if(!files.length){alert('请先选择文件');return false}startUploadQueue(files);return false}function startUploadQueue(files){var queue=document.getElementById('upload-queue'),status=document.getElementById('upload-status');status.textContent='';var failed=0;var items=files.map(function(f){var row=document.createElement('div');row.className='upload-item';var nm=document.createElement('span');nm.className='upload-name';nm.textContent=f.name;var bar=document.createElement('div');bar.className='upload-progress';var inner=document.createElement('div');bar.appendChild(inner);var st=document.createElement('span');st.className='upload-item-status';st.textContent='等待中';row.appendChild(nm);row.appendChild(bar);row.appendChild(st);queue.appendChild(row);return {file:f,bar:inner,state:st}});function next(i){if(i>=items.length){status.textContent='全部完成：成功 '+(items.length-failed)+' 个'+(failed?'，失败 '+failed+' 个':'');document.getElementById('upload-file-input').value='';if(!failed)location.reload();return}var it=items[i];it.state.textContent='上传中';it.state.className='upload-item-status active';var xhr=new XMLHttpRequest();xhr.open('POST','/?view=files&action=upload-stream&account=${encodeURIComponent(accountUsername)}&path=${encodeURIComponent(currentPath)}&name='+encodeURIComponent(it.file.name));xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);it.bar.style.width=p+'%';it.state.textContent='上传中 '+p+'%'}};xhr.onload=function(){if(xhr.status===201){it.bar.style.width='100%';it.state.textContent='完成';it.state.className='upload-item-status ok';next(i+1)}else{it.state.textContent='失败：'+(xhr.responseText||('HTTP '+xhr.status));it.state.className='upload-item-status err';failed++;next(i+1)}};xhr.onerror=function(){it.state.textContent='失败，请重试';it.state.className='upload-item-status err';failed++;next(i+1)};xhr.send(it.file)}next(0)}function promptCopy(form,suggested){var name=prompt('复制为新名称（保存在当前目录）：',suggested||'');if(name===null)return false;name=name.trim();if(!name||name.indexOf('/')>=0||name.indexOf(String.fromCharCode(92))>=0||name.indexOf('..')>=0){alert('名称不合法');return false}form.elements['copyName'].value=name;form.submit();return false}(function(){var card=document.getElementById('upload-card');if(!card)return;['dragover','dragenter'].forEach(function(ev){card.addEventListener(ev,function(e){e.preventDefault();card.classList.add('drag-over')})});['dragleave','drop'].forEach(function(ev){card.addEventListener(ev,function(e){e.preventDefault();card.classList.remove('drag-over')})});card.addEventListener('drop',function(e){var files=e.dataTransfer&&e.dataTransfer.files;if(files&&files.length)startUploadQueue(Array.prototype.slice.call(files))})})()</script></main></body></html>`);
+    return htmlResponse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>文件管理</title><style>${ADMIN_CSS}${FILES_CSS}</style><body>${topbarHtml("文件管理", `<a class="text-link inverse" href="/?view=account&account=${encodeURIComponent(accountUsername)}">返回账户管理</a><a class="text-link inverse" href="/">返回账户选择</a>`)}<main class="dashboard">${pageHeadingHtml("FILE MANAGER", "文件管理", `账户：${accountUsername}　当前位置：/${currentPath}`, `<div class="files-storage-stack"><div class="storage-badge"><span>当前账户已用空间${account.quotaBytes ? " / 配额" : ""}</span><strong>${formatStorageUsage(usedBytes)}${account.quotaBytes ? ` / ${formatStorageUsage(account.quotaBytes)}` : ""}</strong></div><a class="secondary-button" href="/?view=trash&account=${encodeURIComponent(accountUsername)}">回收站</a></div>`)}${batchNotice}<section class="files-search"><form method="get" action="/" class="files-search-form"><input type="hidden" name="view" value="files"><input type="hidden" name="account" value="${escapeHtml(accountUsername)}"><input type="hidden" name="path" value="${escapeHtml(currentPath)}"><input name="q" type="search" placeholder="搜索当前目录及子目录内的文件" value="${escapeHtml(url.searchParams.get("q") || "")}"><button class="secondary-button" type="submit">搜索</button>${query ? `<a class="text-link" href="${pageUrl({ q: "" })}">清除搜索</a>` : ""}</form></section><section class="file-actions"><article class="file-action-card upload-card" id="upload-card"><div class="file-action-heading"><strong>上传文件</strong><span>支持拖拽与多文件，大文件流式上传并显示进度</span></div><div class="upload-row"><input type="file" id="upload-file-input" multiple><button class="primary-button" type="button" onclick="return startUpload()">上传文件</button></div><div class="upload-queue" id="upload-queue"></div><span class="upload-status" id="upload-status"></span></article><article class="file-action-card"><div class="file-action-heading"><strong>新建目录</strong><span>在当前目录创建一个文件夹</span></div><form method="post" action="/?view=files" class="mkdir-form"><input type="hidden" name="action" value="mkdir"><input type="hidden" name="accountUsername" value="${escapeHtml(accountUsername)}"><input type="hidden" name="currentPath" value="${escapeHtml(currentPath)}"><input name="name" placeholder="目录名称" required><button class="secondary-button" type="submit">新建目录</button></form></article></section>${searchHint}<section class="file-table-wrap"><table><thead><tr><th class="check-col"><input type="checkbox" id="files-select-all" onchange="toggleFileSelect(this.checked)" title="全选" aria-label="全选"></th><th>${sortLink("name", "名称")}</th><th>${sortLink("type", "类型")}</th><th>${sortLink("size", "大小")}</th><th>${sortLink("time", "上传时间")}</th><th>操作</th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-state">${query ? "没有匹配的文件" : "当前目录为空"}</td></tr>`}</tbody></table></section>${pager}${batchToolbar}${sharesSection}<script>function startUpload(){var input=document.getElementById('upload-file-input');var files=input.files&&input.files.length?Array.prototype.slice.call(input.files):[];if(!files.length){alert('请先选择文件');return false}startUploadQueue(files);return false}function startUploadQueue(files){var queue=document.getElementById('upload-queue'),status=document.getElementById('upload-status');status.textContent='';var failed=0;var items=files.map(function(f){var row=document.createElement('div');row.className='upload-item';var nm=document.createElement('span');nm.className='upload-name';nm.textContent=f.name;var bar=document.createElement('div');bar.className='upload-progress';var inner=document.createElement('div');bar.appendChild(inner);var st=document.createElement('span');st.className='upload-item-status';st.textContent='等待中';row.appendChild(nm);row.appendChild(bar);row.appendChild(st);queue.appendChild(row);return {file:f,bar:inner,state:st}});function next(i){if(i>=items.length){status.textContent='全部完成：成功 '+(items.length-failed)+' 个'+(failed?'，失败 '+failed+' 个':'');document.getElementById('upload-file-input').value='';if(!failed)location.reload();return}var it=items[i];it.state.textContent='上传中';it.state.className='upload-item-status active';var xhr=new XMLHttpRequest();xhr.open('POST','/?view=files&action=upload-stream&account=${encodeURIComponent(accountUsername)}&path=${encodeURIComponent(currentPath)}&name='+encodeURIComponent(it.file.name));xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);it.bar.style.width=p+'%';it.state.textContent='上传中 '+p+'%'}};xhr.onload=function(){if(xhr.status===201){it.bar.style.width='100%';it.state.textContent='完成';it.state.className='upload-item-status ok';next(i+1)}else{it.state.textContent='失败：'+(xhr.responseText||('HTTP '+xhr.status));it.state.className='upload-item-status err';failed++;next(i+1)}};xhr.onerror=function(){it.state.textContent='失败，请重试';it.state.className='upload-item-status err';failed++;next(i+1)};xhr.send(it.file)}next(0)}function promptCopy(form,suggested){var name=prompt('复制为新名称（保存在当前目录）：',suggested||'');if(name===null)return false;name=name.trim();if(!name||name.indexOf('/')>=0||name.indexOf(String.fromCharCode(92))>=0||name.indexOf('..')>=0){alert('名称不合法');return false}form.elements['copyName'].value=name;form.submit();return false}(function(){var card=document.getElementById('upload-card');if(!card)return;['dragover','dragenter'].forEach(function(ev){card.addEventListener(ev,function(e){e.preventDefault();card.classList.add('drag-over')})});['dragleave','drop'].forEach(function(ev){card.addEventListener(ev,function(e){e.preventDefault();card.classList.remove('drag-over')})});card.addEventListener('drop',function(e){var files=e.dataTransfer&&e.dataTransfer.files;if(files&&files.length)startUploadQueue(Array.prototype.slice.call(files))})})()</script></main></body></html>`);
 }
 
 function adminLoginPage(error = ""): Response {
@@ -2208,7 +2225,10 @@ const CHANGE_PW_CSS = `.pw-grid{display:grid;grid-template-columns:1fr 1fr;gap:2
 const UI_POLISH_CSS = `.login-shell{background:radial-gradient(circle at 15% 15%,rgba(232,179,90,.25),transparent 32%),linear-gradient(145deg,#173b3f,#285d5d);position:relative;overflow:hidden}.login-shell:before{content:"";position:absolute;width:420px;height:420px;border:1px solid rgba(255,255,255,.14);border-radius:50%;transform:translate(55%,30%)}.login-panel{position:relative;background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.8);box-shadow:0 24px 70px rgba(9,35,35,.28);border-radius:8px}.login-panel h1{font-size:34px;letter-spacing:-.04em}.login-panel form{margin-top:26px}.login-panel label{display:block;margin:16px 0 6px;font-size:13px;font-weight:700}.login-panel input{display:block;width:100%;margin-top:7px;padding:13px 14px;border:1px solid #cbd7d3;border-radius:4px;background:#fff;color:#17212b;font:inherit}.login-panel input:focus,.filter-label input:focus,.table-form input:focus{outline:3px solid rgba(169,209,192,.55);outline-offset:1px}.login-panel .primary-button{width:100%;margin-top:14px}.register-button{display:flex;margin-top:12px;text-align:center}.config-card,.summary-card{border-radius:7px;transition:transform .2s ease,box-shadow .2s ease}.config-card:hover,.summary-card:hover{box-shadow:0 18px 38px rgba(31,61,57,.1)}.primary-button,.secondary-button,.danger-button{border-radius:4px;transition:transform .15s ease,filter .15s ease}.primary-button:hover,.secondary-button:hover,.danger-button:hover{filter:brightness(.97);transform:translateY(-1px)}.file-table-wrap{border-radius:7px;box-shadow:0 12px 30px rgba(31,61,57,.06)}.file-table-wrap th{background:#eaf2ee}.page-heading .secondary-button{margin:0}.notice{border-radius:0 4px 4px 0}.topbar{box-shadow:0 3px 16px rgba(10,42,42,.16)}@media(max-width:760px){.page-heading .secondary-button{margin-top:4px}.login-panel{padding:28px 22px}.login-panel h1{font-size:30px}.config-card,.summary-card{border-radius:5px}}`;
 
 function htmlResponse(body: string): Response {
-  const withLogout = body.replaceAll("返回账户选择", "返回用户管理").replace('<span class="status-dot">服务在线</span>', '<span class="status-dot">服务在线</span><a class="text-link inverse" style="margin-left:16px" href="/?action=logout">退出当前账户</a>');
+  // 退出登录必须是 POST（GET 登出可被跨站图片/链接触发），这里把模板里的 GET 链接统一换成同源表单
+  const withLogout = body
+    .replaceAll("返回账户选择", "返回用户管理")
+    .replace(/<a class="text-link inverse"([^>]*)href="\/\?action=logout">([^<]+)<\/a>/g, '<form method="post" action="/?action=logout" style="display:inline;margin:0"><button type="submit" class="text-link inverse"$1style="background:none;border:0;padding:0;cursor:pointer;font:inherit">$2</button></form>');
   const accountFileLink = withLogout.match(/<a class="secondary-button inline-button" href="\/\?view=files&account=([^"]+)">打开此账户文件<\/a>/);
   const withAccountTools = accountFileLink ? withLogout.replace(accountFileLink[0], `<div class="account-actions">${accountFileLink[0]}<a class="secondary-button inline-button" href="/?view=logs&account=${accountFileLink[1]}">访问日志</a><a class="secondary-button inline-button" href="/?view=trash&account=${accountFileLink[1]}">回收站</a><form method="post" action="/?view=account" class="delete-account-form" onsubmit="return confirm('确定要删除此 WebDAV 账户及其全部文件吗？此操作不可恢复！')"><input type="hidden" name="action" value="delete-webdav"><input type="hidden" name="accountUsername" value="${escapeHtml(decodeURIComponent(accountFileLink[1]))}"><button class="danger-button" type="submit">删除整个账户</button></form></div>`) : withLogout;
   // 注入 UI_POLISH_CSS 和 DARK_MODE_CSS
@@ -2648,7 +2668,6 @@ async function deletePath(env: Env, path: string, request?: Request): Promise<Re
 
   // 软删除目录及其内容
   const objects = await listAllObjects(env, `${path}/`);
-  const removedBytes = objects.reduce((total, item) => total + item.size, 0);
   const deletedAtMs = Date.now();
   const deletedAt = new Date().toISOString();
   const versionKey = `${TRASH_PREFIX}${deletedAtMs}_${encodeURIComponent(path)}`;
@@ -2678,9 +2697,8 @@ async function deletePath(env: Env, path: string, request?: Request): Promise<Re
     isDirectory: true,
     fileCount: objects.length,
   }), { expirationTtl: TRASH_RETENTION_DAYS * 24 * 60 * 60 });
-  // sync-collection：目录自身与全部子成员记为已删除（子成员仅记录前 100 条，避免大量 KV 写入）
-  await recordSyncChange(env, path, "deleted");
-  for (const item of objects.slice(0, 100)) await recordSyncChange(env, item.key, "deleted");
+  // sync-collection：目录自身与全部子成员批量记为已删除（子成员仅记录前 100 条，避免单键膨胀）
+  await recordSyncChange(env, [path, ...objects.slice(0, 100).map((item) => item.key)], "deleted");
 
   return new Response(null, { status: 204 });
 }
@@ -2848,10 +2866,10 @@ async function copyOrMove(request: Request, env: Env, source: string, move: bool
     if (descendantLocks.length) return textResponse("Locked descendant resources", 423);
   }
   const objects = await listAllObjects(env, `${source}/`);
-  const sourceDirBytes = objects.reduce((total, item) => total + item.size, 0);
   for (const item of objects) {
     const body = await env.WEBDAV_BUCKET.get(item.key);
-    if (body) await env.WEBDAV_BUCKET.put(`${destination}/${item.key.slice(source.length + 1)}`, body.body, { httpMetadata: body.httpMetadata });
+    if (!body) throw new Error(`failed to read ${item.key}`);
+    await env.WEBDAV_BUCKET.put(`${destination}/${item.key.slice(source.length + 1)}`, body.body, { httpMetadata: body.httpMetadata });
   }
   const sourceDirs = await listAllKV(env, DIR_PREFIX);
   for (const key of sourceDirs) {
@@ -2860,8 +2878,14 @@ async function copyOrMove(request: Request, env: Env, source: string, move: bool
       await env.WEBDAV_KV.put(dirKey(`${destination}${directory.slice(source.length)}`), new Date().toISOString());
     }
   }
-  if (move) await deletePath(env, source);
-  // 目录复制净增源目录字节数；move 时下方 deletePath 已扣除源目录，两者相抵
+  if (move) {
+    for (let index = 0; index < objects.length; index += 1000) {
+      await env.WEBDAV_BUCKET.delete(objects.slice(index, index + 1000).map((item) => item.key));
+    }
+    await deleteMetadataUnder(env, source);
+    await recordSyncChange(env, [source, ...objects.slice(0, 100).map((item) => item.key)], "deleted");
+  }
+  // 目录复制净增源目录字节数；move 时已直接删除源目录，两者相抵
   await env.WEBDAV_KV.put(dirKey(destination), new Date().toISOString());
   await recordSyncChange(env, destination, "modified");
   return new Response(null, { status: 201 });
@@ -2909,8 +2933,8 @@ async function moveEntryTo(env: Env, source: string, targetDir: string): Promise
       await env.WEBDAV_BUCKET.delete(objects.slice(index, index + 1000).map((item) => item.key));
     }
     await deleteMetadataUnder(env, source);
-    // sync-collection：源目录的子成员记为已删除（仅记录前 100 条，避免大量 KV 写入）
-    for (const item of objects.slice(0, 100)) await recordSyncChange(env, item.key, "deleted");
+    // sync-collection：源目录的子成员批量记为已删除（仅记录前 100 条，避免单键膨胀）
+    await recordSyncChange(env, objects.slice(0, 100).map((item) => item.key), "deleted");
   } else {
     const content = await env.WEBDAV_BUCKET.get(r2Key(source));
     if (!content) return "missing";
@@ -2942,6 +2966,13 @@ async function loadLockMap(env: Env): Promise<Map<string, LockInfo[]>> {
   return map;
 }
 
+// 目录/文件条目：object 为 R2 list 已携带的元数据，PROPFIND 据此免去逐条 head
+interface DavEntry {
+  path: string;
+  directory: boolean;
+  object?: R2Object;
+}
+
 async function propfind(request: Request, env: Env, path: string, account?: WebdavAccount, rootEnv?: Env): Promise<Response> {
   const depth = (request.headers.get("Depth") ?? "infinity").trim().toLowerCase();
   if (depth !== "0" && depth !== "1" && depth !== "infinity") return textResponse("Invalid Depth header", 400);
@@ -2959,7 +2990,8 @@ async function propfind(request: Request, env: Env, path: string, account?: Webd
     if (account?.quotaBytes && account.quotaBytes > 0) available = Math.min(available, Math.max(0, account.quotaBytes - await getAccountStorageUsage(env)));
     quotaXml = `<d:quota-used-bytes>${used}</d:quota-used-bytes><d:quota-available-bytes>${available}</d:quota-available-bytes>`;
   }
-  const entries = [{ path, directory: rootIsDirectory }];
+  // 条目携带 list 阶段已返回的 R2 元数据，PROPFIND 因此不必逐条 head
+  const entries: DavEntry[] = [{ path, directory: rootIsDirectory, object: rootObject ?? undefined }];
   const lockMap = await loadLockMap(env);
   if (depth === "1" && rootIsDirectory) entries.push(...await listChildren(env, path));
   if (depth === "infinity" && rootIsDirectory) entries.push(...await listDescendants(env, path));
@@ -2973,12 +3005,19 @@ async function propfind(request: Request, env: Env, path: string, account?: Webd
       return `${openTag}${item.value ? escapeXml(item.value) : ""}</${item.name}>`;
     }).join("");
   };
-  const xml = (await Promise.all(entries.map(async (entry) => propResponse(request, env, entry.path, entry.directory, account, entry.directory ? quotaXml : "", lockMap, await deadPropsXml(entry.path))))).join("");
+  const xmlParts: string[] = [];
+  // 分批只为压住单次请求的子请求并发：每批 25 条，元数据已在列表阶段拿到
+  for (let index = 0; index < entries.length; index += 25) {
+    const batch = entries.slice(index, index + 25);
+    xmlParts.push(...await Promise.all(batch.map(async (entry) => propResponse(request, env, entry.path, entry.directory, account, entry.directory ? quotaXml : "", lockMap, await deadPropsXml(entry.path), entry.object))));
+  }
+  const xml = xmlParts.join("");
   return new Response(`<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">${xml}</d:multistatus>`, { status: 207, headers: { "Content-Type": "text/xml; charset=utf-8", DAV: "1, 2", "Cache-Control": "no-store" } });
 }
 
-async function propResponse(request: Request, env: Env, path: string, directory: boolean, account?: WebdavAccount, quotaXml = "", lockMap: Map<string, LockInfo[]> = new Map(), deadPropsXml = ""): Promise<string> {
-  const object = directory ? null : await env.WEBDAV_BUCKET.head(r2Key(path));
+async function propResponse(request: Request, env: Env, path: string, directory: boolean, account?: WebdavAccount, quotaXml = "", lockMap: Map<string, LockInfo[]> = new Map(), deadPropsXml = "", listed?: R2Object): Promise<string> {
+  // listed 来自 R2 list（size/uploaded/httpEtag 已随列表返回）；缺失时才回退到 head
+  const object = directory ? null : (listed ?? await env.WEBDAV_BUCKET.head(r2Key(path)));
   const displayName = path ? path.slice(path.lastIndexOf("/") + 1) : "WebDAV";
   // creationdate：目录取 dir: 标记的创建时间，文件取 R2 上传时间（RFC 4918 定义为资源创建时刻）
   const created = directory ? (await env.WEBDAV_KV.get(dirKey(path)) || new Date().toISOString()) : (object?.uploaded?.toISOString() ?? new Date().toISOString());
@@ -3080,10 +3119,11 @@ async function searchMethod(request: Request, env: Env, path: string, account?: 
   const keyword = (sqlLike?.[1] ?? likeLiteral?.[1] ?? literal?.[1] ?? quoted?.[1] ?? "").replace(/^%+|%+$/g, "").trim().toLowerCase();
   if (!keyword) return textResponse("Bad Request: no search keyword found", 400);
   const base = path ? `${path}/` : "";
-  const matches: Array<{ path: string; directory: boolean }> = [];
+  // 文件条目直接带上 list 返回的元数据，200 条结果不再产生 200 次 head
+  const matches: DavEntry[] = [];
   for (const object of await listAllObjects(env, base)) {
     if (object.key.startsWith("__trash/")) continue;
-    if (object.key.slice(object.key.lastIndexOf("/") + 1).toLowerCase().includes(keyword)) matches.push({ path: object.key, directory: false });
+    if (object.key.slice(object.key.lastIndexOf("/") + 1).toLowerCase().includes(keyword)) matches.push({ path: object.key, directory: false, object });
     if (matches.length >= 200) break;
   }
   if (matches.length < 200) {
@@ -3096,7 +3136,7 @@ async function searchMethod(request: Request, env: Env, path: string, account?: 
       }
     }
   }
-  const xml = (await Promise.all(matches.map((entry) => propResponse(request, env, entry.path, entry.directory, account)))).join("");
+  const xml = (await Promise.all(matches.map((entry) => propResponse(request, env, entry.path, entry.directory, account, "", new Map(), "", entry.object)))).join("");
   return new Response(`<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">${xml}</d:multistatus>`, { status: 207, headers: { "Content-Type": "text/xml; charset=utf-8", DAV: "1, 2", "Cache-Control": "no-store" } });
 }
 
@@ -3106,14 +3146,14 @@ function urlPath(env: Env, path: string, account?: WebdavAccount): string {
   return `/${[prefix, accountPrefix, path].filter(Boolean).join("/").split("/").map(encodeURIComponent).join("/")}`;
 }
 
-async function listChildren(env: Env, path: string): Promise<Array<{ path: string; directory: boolean }>> {
+async function listChildren(env: Env, path: string): Promise<DavEntry[]> {
   const prefix = path ? `${path}/` : "";
-  const listed = await env.WEBDAV_BUCKET.list({ prefix, delimiter: "/" });
+  const listed = await env.WEBDAV_BUCKET.list({ prefix, delimiter: "/", include: ["httpMetadata"] });
   // __trash 为保留命名空间：requestPath 已拒绝访问，列举时同样不可见
-  const result = listed.delimitedPrefixes.filter((item) => !item.slice(0, -1).split("/").includes("__trash")).map((item) => ({ path: item.slice(0, -1), directory: true }));
+  const result: DavEntry[] = listed.delimitedPrefixes.filter((item) => !item.slice(0, -1).split("/").includes("__trash")).map((item) => ({ path: item.slice(0, -1), directory: true }));
   for (const object of listed.objects) {
     if (object.key.split("/").includes("__trash")) continue;
-    result.push({ path: object.key, directory: false });
+    result.push({ path: object.key, directory: false, object });
   }
   const dirs = await listAllKV(env, `${DIR_PREFIX}${encodeURIComponent(prefix)}`);
   for (const key of dirs) {
@@ -3123,8 +3163,8 @@ async function listChildren(env: Env, path: string): Promise<Array<{ path: strin
   return [...new Map(result.map((entry) => [entry.path, entry])).values()];
 }
 
-async function listDescendants(env: Env, path: string): Promise<Array<{ path: string; directory: boolean }>> {
-  const descendants: Array<{ path: string; directory: boolean }> = [];
+async function listDescendants(env: Env, path: string): Promise<DavEntry[]> {
+  const descendants: DavEntry[] = [];
   const children = await listChildren(env, path);
   for (const child of children) {
     descendants.push(child);
@@ -3141,8 +3181,8 @@ async function listAllObjects(env: Env, prefix: string): Promise<R2Object[]> {
   const result: R2Object[] = [];
   let cursor: string | undefined;
   do {
-    // 必须显式 include customMetadata，否则回收站恢复/永久删除无法通过 originalPath 匹配对象
-    const page = await env.WEBDAV_BUCKET.list({ prefix, cursor, include: ["customMetadata"] });
+    // 显式 include httpMetadata 与 customMetadata：SEARCH/PROPFIND 复用 Content-Type，回收站依赖 originalPath
+    const page = await env.WEBDAV_BUCKET.list({ prefix, cursor, include: ["httpMetadata", "customMetadata"] });
     result.push(...page.objects);
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
@@ -3215,8 +3255,12 @@ async function listAllKV(env: Env, prefix: string): Promise<string[]> {
 async function deleteWebdavAccountData(env: Env, account: WebdavAccount): Promise<void> {
   const scopedEnv = createScopedEnv(env, storageScope(account));
   const [objects, keys] = await Promise.all([listAllObjects(scopedEnv, ""), listAllKV(scopedEnv, "")]);
-  for (const object of objects) await scopedEnv.WEBDAV_BUCKET.delete(object.key);
-  for (const key of keys) await scopedEnv.WEBDAV_KV.delete(key);
+  for (let index = 0; index < objects.length; index += 1000) {
+    await scopedEnv.WEBDAV_BUCKET.delete(objects.slice(index, index + 1000).map((object) => object.key));
+  }
+  for (let index = 0; index < keys.length; index += 20) {
+    await Promise.all(keys.slice(index, index + 20).map((key) => scopedEnv.WEBDAV_KV.delete(key)));
+  }
 }
 
 async function deleteMetadataUnder(env: Env, path: string): Promise<void> {
@@ -3256,12 +3300,9 @@ const RATE_LIMIT_PREFIX = "ratelimit:";
 
 // 新增：检查流量限制
 async function checkRateLimit(env: Env, clientIp: string, method: string, contentLength: number): Promise<{ allowed: boolean; retryAfter?: number }> {
-  // 每分钟请求数：官方 Rate Limiting binding（不占 KV 配额，也无 KV 读改写非原子问题）；读取与修改请求都限流
-  const minute = await env.RATE_LIMITER.limit({ key: clientIp });
-  if (!minute.success) return { allowed: false, retryAfter: 60 };
-
-  // 每小时上传流量（仅 PUT）：需累计字节数，binding 无法表达，保留 KV 计数
-  if (method !== "PUT") return { allowed: true };
+  // 每分钟请求数由 fetch 入口的 RATE_LIMITER binding 处理（不占 KV 配额）；这里只管每小时上传字节，
+  // 字节需要累计，binding 表达不了，只能用 KV 计数
+  if (method !== "PUT" || contentLength <= 0) return { allowed: true };
   const now = Date.now();
   const hourKey = `${RATE_LIMIT_PREFIX}${clientIp}:hour:${Math.floor(now / 3600000)}`;
   const hourBytes = parseInt(await env.WEBDAV_KV.get(hourKey) || "0");
@@ -3269,9 +3310,13 @@ async function checkRateLimit(env: Env, clientIp: string, method: string, conten
   if (hourBytes + contentLength > DEFAULT_RATE_LIMIT.maxUploadBytesPerHour) {
     return { allowed: false, retryAfter: 3600 - (Math.floor(now / 1000) % 3600) };
   }
-  // 按约 1/10 概率批量回写 +10×contentLength，省 90% 计数器写入；
-  // 上限仅作防滥用安全阀，允许 ±少量字节计数误差（实际累计可能比真实少 0~9 倍单条大小）
-  if (Math.random() < 0.1) await env.WEBDAV_KV.put(hourKey, String(hourBytes + contentLength * 10), { expirationTtl: 3700 });
+  // 每次 PUT 精确回写：用 1 次 KV 写换 1GB/小时配额的准确性（概率采样会让这个上限形同虚设）
+  try {
+    await env.WEBDAV_KV.put(hourKey, String(hourBytes + contentLength), { expirationTtl: 3700 });
+  } catch (error) {
+    // 计数写失败不应把上传打成 500：本次放行，最坏情况是这个 IP 的小时配额暂时偏松
+    console.error("Failed to update upload rate counter", error);
+  }
   return { allowed: true };
 }
 

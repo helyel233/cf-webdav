@@ -22,7 +22,7 @@
 - **配额（RFC 4331）**：`PROPFIND` 返回可用/已用容量与 `creationdate`
 - **路径规范化**：Unicode NFC 归一（避免 macOS Finder NFD 文件名跨平台重复），拒绝控制字符
 - **语义化错误**：带请求体的 `MKCOL` → `415`；`GET` 集合 → `405`；配置 `MAX_UPLOAD_BYTES` 后超限 `PUT` → `413` 并附 `X-Upload-Limit` 头
-- **流量限制**：默认每分钟 60 次请求、每小时上传 1 GB，超出返回 `429`
+- **流量限制**：默认每分钟 60 次请求、每小时上传 1 GB，超出返回 `429`。管理页与 WebDAV/分享按来源 IP 各自分桶计数，因此同一 IP 的两类流量互不挤占配额（单 IP 合计上限为两个桶之和）
 
 ### 管理后台
 
@@ -136,7 +136,7 @@ npm run deploy
 | `MAX_UPLOAD_BYTES` | var | 否 | 单次 PUT 上传字节上限（0/缺省 = 不限制），超出返回 `413` |
 | `MIN_PASSWORD_LENGTH` | var | 否 | 密码最小长度（默认 8，范围 8-128），另要求同时包含字母与数字 |
 | `SESSION_IDLE_MINUTES` | var | 否 | 会话空闲超时分钟数（0/缺省 = 不启用） |
-| `LOGIN_MAX_ATTEMPTS` | var | 否 | 登录防爆破窗口期内最大失败次数（默认 5） |
+| `LOGIN_MAX_ATTEMPTS` | var | 否 | 登录防爆破窗口期内最大失败次数（默认 5）。仅作用于后台登录；WebDAV 客户端认证固定不低于 20 次，避免客户端自动重试把账户锁死 |
 | `LOGIN_LOCK_MINUTES` | var | 否 | 登录防爆破锁定分钟数（默认 15） |
 | `SECURITY_CONTACT` | var | 否 | security.txt 漏洞报告联系方式，如 `mailto:security@example.com` |
 | `TURNSTILE_SITE_KEY` | var | 否 | Turnstile 站点密钥（与 Secret 同时配置才启用，用于公开注册） |
@@ -193,7 +193,13 @@ curl -s -u admin:change-this-local-password -X SEARCH -H 'Content-Type: applicat
 # 合规端点（无需认证）
 curl -s http://localhost:8787/robots.txt
 curl -s http://localhost:8787/.well-known/security.txt
+
+# 管理页 CSRF 门禁：跨站 Origin 的 POST 必须 403，同源 POST 才放行
+curl -i -X POST -H 'Origin: https://evil.example' 'http://localhost:8787/?action=logout'
+curl -i -X POST -H 'Origin: http://localhost:8787' 'http://localhost:8787/?action=logout'
 ```
+
+改密门禁需浏览器验证（每次部署做一次）：用默认账户 `admin / admin123456` 登录，应被强制停在 `/?view=change-password`；改密成功后回到登录页，再用新密码登录应直接进首页。若停在首页而不是改密页，说明 `adminRequest` 里「强制改密 → 超管分支」的判断顺序被改坏了。
 
 ## 架构说明
 
